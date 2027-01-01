@@ -39,6 +39,7 @@ use crate::{
 
 // Context menu ids. Submenus share the id of the entry that opens them; list items use
 // `*_BASE + index`.
+mod farm;
 mod life;
 
 const MENU_HIDE: u32 = 2;
@@ -149,6 +150,7 @@ struct RuntimeState {
     last_frame_idx: usize,
     last_bubble: Option<String>,
     last_autosave: Instant,
+    farm: farm::Garden,
     life: life::LifeState,
     /// Name filter of the store, typed into the desktop input box.
     food_query: String,
@@ -1220,6 +1222,7 @@ impl RuntimeState {
             | MENU_BACKPACK
             | MENU_WORK
             | MENU_SETTINGS
+            | farm::MENU
             | life::MENU_TRAVEL
             | life::MENU_SCHEDULE
             | life::MENU_AGENCY
@@ -1229,6 +1232,7 @@ impl RuntimeState {
             | MENU_SELF_CARE
             | MENU_AUTO_WORK
             | MENU_RELOAD
+            | farm::FIRST..=farm::LAST
             | MENU_STORE_CHIP..=MENU_STORE_CLEAR => current_sub,
             // Rows inside the daily-life submenus.
             106.. => current_sub,
@@ -1364,6 +1368,7 @@ impl RuntimeState {
         self.life_main_entries(&mut entries);
         entries.extend([
             MenuEntry::separator(),
+            MenuEntry::submenu(farm::MENU, "Farm").subtext(self.farm.summary()),
             MenuEntry::submenu(MENU_SETTINGS, "Settings"),
             MenuEntry::item(MENU_HIDE, "Hide Pet"),
             MenuEntry::item(MENU_QUIT, "Quit"),
@@ -1537,12 +1542,21 @@ impl RuntimeState {
                     MenuEntry::item(MENU_RELOAD, "Reload config.toml"),
                 ]);
             }
+            farm::MENU => return self.farm_entries(),
             _ => self.life_submenu_entries(sub_id, hovered_id, &mut entries),
         }
         entries
     }
 
     fn handle_menu_action(&mut self, action_id: u32) {
+        if action_id == farm::MENU {
+            return;
+        }
+        if (farm::FIRST..=farm::LAST).contains(&action_id) {
+            self.farm_action(action_id);
+            self.redraw_menu(action_id);
+            return;
+        }
         if self.life_menu_action(action_id) {
             return;
         }
@@ -1995,6 +2009,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
                 state.anim.show_bubble(report.message(), 6_000);
                 state.sync_tray();
             }
+            state.farm_tick(dt_secs);
             state.life_tick(dt_secs);
             if state.world.pet.level > level_before {
                 state.anim.on_level_up(&state.anim_index, &mut state.world);
@@ -2308,6 +2323,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
     let ai_worker = crate::ai::AiWorker::spawn(config.ai.clone());
     let audio_monitor = crate::music::AudioMonitor::spawn();
     let mut state = RuntimeState {
+        farm: farm::Garden::load(paths.data_dir.join("garden-v1.json")),
         leisure: Leisure {
             enabled: matches!(leisure.as_str(), "on" | "fast"),
             fast: leisure == "fast",

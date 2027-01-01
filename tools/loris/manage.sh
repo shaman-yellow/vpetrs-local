@@ -26,6 +26,7 @@ build_local() {
         cd "$src"
         cargo test --release --locked -p vpet-core --lib -j "$jobs" --target-dir "$root/build-menu"
         cargo test --release --locked -p vpet-render --lib -j "$jobs" --target-dir "$root/build-menu" menu::tests::readable_cards
+        cargo test --release --locked -p vpet-app --bin vpet-rs -j "$jobs" --target-dir "$root/build-menu" app_loop::farm::tests
         cargo build --release --locked -p vpet-app -j "$jobs" --target-dir "$root/build-menu"
     )
     candidate="$root/build-menu/release/vpet-rs"
