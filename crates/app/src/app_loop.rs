@@ -39,7 +39,7 @@ use crate::{
 
 // Context menu ids. Submenus share the id of the entry that opens them; list items use
 // `*_BASE + index`.
-mod farm;
+mod fishing;
 mod life;
 
 const MENU_HIDE: u32 = 2;
@@ -150,7 +150,7 @@ struct RuntimeState {
     last_frame_idx: usize,
     last_bubble: Option<String>,
     last_autosave: Instant,
-    farm: farm::Garden,
+    fishing: fishing::Angler,
     life: life::LifeState,
     /// Name filter of the store, typed into the desktop input box.
     food_query: String,
@@ -1222,7 +1222,7 @@ impl RuntimeState {
             | MENU_BACKPACK
             | MENU_WORK
             | MENU_SETTINGS
-            | farm::MENU
+            | fishing::MENU
             | life::MENU_TRAVEL
             | life::MENU_SCHEDULE
             | life::MENU_AGENCY
@@ -1232,7 +1232,7 @@ impl RuntimeState {
             | MENU_SELF_CARE
             | MENU_AUTO_WORK
             | MENU_RELOAD
-            | farm::FIRST..=farm::LAST
+            | fishing::FIRST..=fishing::LAST
             | MENU_STORE_CHIP..=MENU_STORE_CLEAR => current_sub,
             // Rows inside the daily-life submenus.
             106.. => current_sub,
@@ -1366,9 +1366,11 @@ impl RuntimeState {
             MenuEntry::separator(),
         ]);
         self.life_main_entries(&mut entries);
+        if self.fishing.ready {
+            entries.push(MenuEntry::submenu(fishing::MENU, "Fishing").subtext(self.fishing_status()));
+        }
         entries.extend([
             MenuEntry::separator(),
-            MenuEntry::submenu(farm::MENU, "Farm").subtext(self.farm.summary()),
             MenuEntry::submenu(MENU_SETTINGS, "Settings"),
             MenuEntry::item(MENU_HIDE, "Hide Pet"),
             MenuEntry::item(MENU_QUIT, "Quit"),
@@ -1542,19 +1544,18 @@ impl RuntimeState {
                     MenuEntry::item(MENU_RELOAD, "Reload config.toml"),
                 ]);
             }
-            farm::MENU => return self.farm_entries(),
+            fishing::MENU => return self.fishing_entries(),
             _ => self.life_submenu_entries(sub_id, hovered_id, &mut entries),
         }
         entries
     }
 
     fn handle_menu_action(&mut self, action_id: u32) {
-        if action_id == farm::MENU {
+        if action_id == fishing::MENU {
             return;
         }
-        if (farm::FIRST..=farm::LAST).contains(&action_id) {
-            self.farm_action(action_id);
-            self.redraw_menu(action_id);
+        if (fishing::FIRST..=fishing::LAST).contains(&action_id) {
+            self.fishing_action(action_id);
             return;
         }
         if self.life_menu_action(action_id) {
@@ -1797,6 +1798,8 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
         .get(&pet_cfg.id)
         .cloned()
         .unwrap_or_default();
+    let fishing_ready = pet_cfg.id.eq_ignore_ascii_case("vup")
+        && fishing::attach(&paths.data_dir, &mut anim_index);
     let is_new_year =
         [Holiday::NewYear, Holiday::SpringFestival].map(|h| h.in_season(unix_now())) != [false; 2];
     if !is_new_year {
@@ -2009,7 +2012,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
                 state.anim.show_bubble(report.message(), 6_000);
                 state.sync_tray();
             }
-            state.farm_tick(dt_secs);
+            state.fishing_tick(dt_secs);
             state.life_tick(dt_secs);
             if state.world.pet.level > level_before {
                 state.anim.on_level_up(&state.anim_index, &mut state.world);
@@ -2129,6 +2132,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
                                     }
                                 }
                             } else {
+                                if state.fishing_click() { continue; }
                                 let (px, py) = state.shell.position();
                                 let zone = classify_hit_zone(
                                     &state.pet_cfg,
@@ -2264,6 +2268,10 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
                 &state.anim_index,
                 &mut state.world,
             );
+            // Hand off C_End to the next stage before drawing an interim idle frame.
+            if state.anim.fishing_done {
+                state.fishing_tick(0.0);
+            }
             if state.leisure.stage != Detour::None && !state.owns_detour() {
                 if peeking && matches!(state.anim.state(), crate::anim::ActionState::Working { .. }) {
                     state.detour_action();
@@ -2305,6 +2313,9 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
             }
         }
         eprintln!("Leisure: mode={} indexed (graph, minimum level)={:?}", leisure, pool);
+        if fishing_ready {
+            pool.push(("@angling".into(), 0));
+        }
         anim.set_play_pool(pool, leisure == "fast");
     }
 
@@ -2323,7 +2334,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
     let ai_worker = crate::ai::AiWorker::spawn(config.ai.clone());
     let audio_monitor = crate::music::AudioMonitor::spawn();
     let mut state = RuntimeState {
-        farm: farm::Garden::load(paths.data_dir.join("garden-v1.json")),
+        fishing: fishing::Angler::open(&paths.data_dir, &config.app.profile, fishing_ready),
         leisure: Leisure {
             enabled: matches!(leisure.as_str(), "on" | "fast"),
             fast: leisure == "fast",

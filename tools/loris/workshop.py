@@ -161,81 +161,6 @@ def fetch(keys,login):
         else:print('Check Steam access to VPet (1920960), item availability and network.')
     return done
 
-def inspect_farm():
-    import collections,hashlib,zipfile
-    item='3861624599'
-    ap=argparse.ArgumentParser(prog='vpet-try.sh farm')
-    ap.add_argument('action',choices=['inspect','refresh'],nargs='?',default='inspect')
-    g=ap.add_mutually_exclusive_group()
-    g.add_argument('--login',action='store_true')
-    g.add_argument('--offline',action='store_true')
-    a=ap.parse_args()
-    need(not (a.offline and a.action=='refresh'),'refresh requires network access')
-    state.mkdir(parents=True,exist_ok=True)
-    with (state/'lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        # Never add this code plugin to the installable data pack set.
-        packs['farm']=item
-        rel=Path('steamapps/workshop/content/1920960')/item
-        batches=sorted(state.glob('batch-*/'+str(rel)),key=lambda p:p.stat().st_mtime_ns,reverse=True)
-        candidates=[d/item for d in libraries()]+[p for p in batches if p.resolve().is_relative_to(state.resolve())]
-        candidates += [state/p/rel for p in ('tools','steam-home/Steam','steam-home/.local/share/Steam','steam-home/.steam/steamcmd')]
-        folder=next((p for p in candidates if p.is_dir() and not p.is_symlink() and any(p.iterdir())),None)
-        if (folder is None or a.action=='refresh') and not a.offline:
-            folder=fetch(['farm'],a.login).get('farm')
-        need(folder is not None,'Farm not found. Try farm inspect --login or check Workshop item 3861624599.')
-        need(not folder.is_symlink() and folder.name==item,'Unexpected farm folder')
-        folder=folder.resolve()
-        files=[]
-        for p in folder.rglob('*'):
-            need(not p.is_symlink(),'Unexpected symlink in package')
-            if p.is_file():
-                need(p.resolve().is_relative_to(folder),'Unexpected external file')
-                files.append(p)
-        need(files,'Empty farm package')
-        counts=collections.Counter()
-        manifest=[]
-        hints=set()
-        archives=[]
-        kinds={'source':'.cs .csproj .sln .xaml .vb .fs .rs .lua .py .js .ts .cpp'.split(),
-               'binary':'.dll .exe .so .wasm'.split(),
-               'data':'.lps .json .csv .xml .yaml .yml .toml .db .sqlite .ini'.split(),
-               'images':'.png .jpg .webp .gif .bmp .jpeg'.split(),
-               'archive':'.zip .7z .rar .tar .gz'.split()}
-        fingerprint=hashlib.sha256()
-        for p in sorted(files):
-            name=p.relative_to(folder).as_posix()
-            ext=p.suffix.lower()
-            group=next((k for k,v in kinds.items() if ext in v),'other')
-            counts[group]+=1
-            digest=hashlib.sha256()
-            with p.open('rb') as stream:
-                for buf in iter(lambda:stream.read(262144),b''):digest.update(buf)
-            fingerprint.update(name.encode('utf-8','surrogateescape')+b'\0'+digest.digest())
-            manifest.append(dict(path=name,kind=group,bytes=p.stat().st_size,sha256=digest.hexdigest()))
-            if p.stat().st_size<2_000_000 and (group in ('data','source') or ext in ('.md','.txt','.url')):
-                hints.update(re.findall(r'https://(?:github\.com|gitee\.com|gitlab\.com)/[\w.-]+/[\w.-]+',p.read_text(errors='replace'),re.I))
-            if ext=='.zip' and p.stat().st_size<32_000_000:
-                try:
-                    with zipfile.ZipFile(p) as z:
-                        archives.append(dict(path=name,entries=len(z.filelist),source_names=[i.filename for i in z.filelist if Path(i.filename).suffix.lower() in kinds['source']][:100]))
-                except (zipfile.BadZipFile,OSError,ValueError):archives.append(dict(path=name,error='unreadable'))
-        report=dict(app=1920960,item=int(item),sha256=fingerprint.hexdigest(),counts=dict(counts),
-                    repository_hints=sorted(hints),zip_index=archives,files=manifest)
-        out=root/'farm-report.json'
-        with tempfile.NamedTemporaryFile(mode='w',dir=root,delete=False) as f:
-            json.dump(report,f,indent=2)
-        Path(f.name).replace(out)
-        print('Farm inspected only. No plugin loaded. No pet restart.')
-        print('Package:',ascii(str(folder)))
-        print('Counts:',dict(counts))
-        print('Source-like files:',counts['source'],' Binaries:',counts['binary'])
-        for entry in [e for e in manifest if e['kind'] in ('source','binary','archive') or e['path'].lower().endswith(('info.lps','license','readme.md'))][:24]:
-            print(entry['kind'],ascii(entry['path']),entry['bytes'],'bytes')
-        if hints:print('Repository hints (unverified):',ascii(sorted(hints)[:10]))
-        if archives:print('ZIP indexes included in report. No extraction.')
-        print('Report:',out)
-
 def sources(keys,refresh,login,offline):
     cache=state/'downloads.json'
     saved=json.loads(cache.read_text()) if cache.is_file() else {}
@@ -439,7 +364,6 @@ def main():
         change(list(found),found)
 if __name__=='__main__':
     try:
-        if os.environ.get('VPET_MANAGER_ACTION')=='farm':inspect_farm()
-        else:main()
+        main()
     except (OSError,ValueError,KeyError,tarfile.TarError,subprocess.SubprocessError) as e:
         sys.exit('Error: '+str(e))

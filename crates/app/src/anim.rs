@@ -85,6 +85,7 @@ pub enum ActionState {
         exiting: bool,
     },
     Idle,
+    Angling(&'static str),
     IdleFidget {
         name: Option<String>,
     },
@@ -151,7 +152,7 @@ impl ActionState {
         match self {
             Self::Sleeping { .. } => 10,
             Self::Idle => 20,
-            Self::IdleFidget { .. } | Self::Nap { .. } => 22,
+            Self::Angling(_) | Self::IdleFidget { .. } | Self::Nap { .. } => 22,
             Self::StateOne | Self::StateTwo { .. } => 25,
             Self::Moving { .. } => 30,
             Self::SideHide { .. } => 35,
@@ -221,6 +222,8 @@ pub struct InteractionController {
     play_previous: Option<usize>,
     play_fast: bool,
     play_visible: bool,
+    pub(crate) wants_cast: bool,
+    pub(crate) fishing_done: bool,
     bubble_text: Option<String>,
     bubble_remaining_ms: u32,
     walk_subpx: f64,
@@ -256,6 +259,8 @@ impl InteractionController {
             play_previous: None,
             play_fast: false,
             play_visible: false,
+            wants_cast: false,
+            fishing_done: false,
             bubble_text: None,
             bubble_remaining_ms: 0,
             walk_subpx: 0.0,
@@ -283,7 +288,7 @@ impl InteractionController {
     }
 
     pub fn detour_choices(&self, level: u32, current: &str) -> Vec<String> {
-        self.play_pool.iter().filter(|(g, limit)| *limit <= level && !g.eq_ignore_ascii_case(current))
+        self.play_pool.iter().filter(|(g, limit)| g != "@angling" && *limit <= level && !g.eq_ignore_ascii_case(current))
             .map(|(g, _)| format!("leisure/{g}")).collect()
     }
 
@@ -724,7 +729,12 @@ impl InteractionController {
                             self.play_previous = Some(at);
                             let graph = &self.play_pool[at].0;
                             eprintln!("Leisure: graph={:?}", graph);
-                            Some(ActionState::IdleFidget { name: Some(format!("leisure/{graph}")) })
+                            if graph == "@angling" {
+                                self.wants_cast = true;
+                                None
+                            } else {
+                                Some(ActionState::IdleFidget { name: Some(format!("leisure/{graph}")) })
+                            }
                         }
                     }
                     IdleChoice::Move
@@ -1085,6 +1095,8 @@ impl InteractionController {
             ActionState::Idle => {
                 resolve_chain_start(index, GraphType::Default, None, mode, seed, None, true)
             }
+            ActionState::Angling(graph) =>
+                resolve_chain_start(index, GraphType::Common, Some(graph), mode, seed, None, false),
             ActionState::IdleFidget { name: Some(tag) } if tag.starts_with("leisure/") =>
                 resolve_chain_start(index, GraphType::Work, tag.strip_prefix("leisure/"),
                     mode, seed, Some(4), false),
@@ -1353,6 +1365,15 @@ impl InteractionController {
         }
     }
 
+    // Finish the current loop before handing off to C_End.
+    pub(crate) fn end_fishing_loop(&mut self) {
+        if matches!(self.state, ActionState::Angling(_))
+            && let Some(ActiveClip { phase: SegmentPhase::BLoop { remaining_loops }, .. }) = &mut self.active_clip
+        {
+            *remaining_loops = Some(1);
+        }
+    }
+
     fn on_segment_finished(&mut self, index: &AnimationIndex, world: &mut World) {
         let Some(prev) = self.active_clip.clone() else {
             return;
@@ -1476,6 +1497,7 @@ impl InteractionController {
                 self.finish_transient_state(index, world);
             }
             SegmentPhase::CEnd => {
+                self.fishing_done = matches!(self.state, ActionState::Angling(_));
                 self.finish_transient_state(index, world);
             }
             SegmentPhase::Single { looped } => {

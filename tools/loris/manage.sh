@@ -26,7 +26,7 @@ build_local() {
         cd "$src"
         cargo test --release --locked -p vpet-core --lib -j "$jobs" --target-dir "$root/build-menu"
         cargo test --release --locked -p vpet-render --lib -j "$jobs" --target-dir "$root/build-menu" menu::tests::readable_cards
-        cargo test --release --locked -p vpet-app --bin vpet-rs -j "$jobs" --target-dir "$root/build-menu" app_loop::farm::tests
+        cargo test --release --locked -p vpet-app --bin vpet-rs -j "$jobs" --target-dir "$root/build-menu" fishing
         cargo build --release --locked -p vpet-app -j "$jobs" --target-dir "$root/build-menu"
     )
     candidate="$root/build-menu/release/vpet-rs"
@@ -51,8 +51,11 @@ launch_pet() {
 }
 case "$action" in
     paths) exec python3 "$here/layout.py" ;;
-    farm|mods)
-        export VPET_MANAGER_SELF="$here/manage.sh" VPET_MANAGER_ACTION="$action"
+    fisher)
+        python3 "$here/fisher.py" "$@"
+        case ${1:-status} in install|update|enable|disable) if running; then action=restart; else exit 0; fi ;; *) exit 0 ;; esac ;;
+    mods)
+        export VPET_MANAGER_SELF="$here/manage.sh"
         exec python3 "$here/workshop.py" "$@" ;;
     dev)
         case ${1:-status} in
@@ -87,7 +90,7 @@ case "$action" in
         echo 'install | bind | update (origin, fast-forward only) | dev status | dev build | dev deploy'
         echo 'autoplay on|fast|off|status [--snacks|--no-snacks]'
         echo 'mods status|scan|install|add|remove|set|update|sync|off [packs] [--login|--offline]'
-        echo 'farm inspect|refresh [--login|--offline]'
+        echo 'fisher install|update [--login] | status | enable [local-pack] | disable'
         exit ;;
     log) exec tail -80 "$log" ;;
     install|start|restart) ;;
