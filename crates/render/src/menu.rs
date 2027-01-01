@@ -22,6 +22,8 @@ pub struct Meter {
 pub struct MenuEntry {
     pub id: u32,
     pub label: String,
+    pub stacked: bool,
+    pub details: bool,
     /// Right-aligned secondary text.
     pub subtext: Option<String>,
     pub checked: Option<bool>,
@@ -133,6 +135,8 @@ impl MenuEntry {
 
     #[must_use]
     pub const fn height(&self) -> i32 {
+        if self.details { return 104; }
+        if self.stacked { return 42; }
         if self.is_header {
             32
         } else if self.is_separator {
@@ -609,13 +613,40 @@ impl ContextMenuRenderer {
                 );
                 label_x += ICON_PX as i32 + 8;
             }
+            if entry.details {
+                let w = right - label_x;
+                let buffs = entry.subtext.as_deref().unwrap_or("");
+                let mut px = font_px;
+                let rows = loop {
+                    let lines = self.detail_rows(&entry.label, buffs, px, w);
+                    if lines.len() <= 5 || px <= 10.0 { break lines; }
+                    px -= 1.0;
+                };
+                for (n, (line, buff)) in rows.iter().take(5).enumerate() {
+                    let mut buf = self.shape_line(line, px, w);
+                    let color = if *buff { style.check_bg_rgba } else { style.text_rgba };
+                    self.draw_buffer(pixmap, &mut buf, label_x, y + 4 + n as i32 * 19, color);
+                }
+                y += height;
+                continue;
+            }
+            if entry.stacked {
+                let w = right - label_x;
+                let mut title = self.shape_line(&entry.label, font_px, w);
+                let mut note = self.shape_line(entry.subtext.as_deref().unwrap_or(""), small_px, w);
+                self.draw_buffer(pixmap, &mut title, label_x, y + 2, style.text_rgba);
+                self.draw_buffer(pixmap, &mut note, label_x, y + 20, sub_rgba);
+                y += height;
+                continue;
+            }
             let mut label_end = right;
             if entry.submenu_id.is_some() {
                 draw_arrow(pixmap, right as f32, (y + height / 2) as f32, sub_rgba);
                 label_end -= 14;
             }
             if let Some(sub) = &entry.subtext {
-                let mut buffer = self.shape_line(sub, small_px, i32::MAX);
+                let sub_limit = ((label_end - label_x) * 2 / 3).max(1);
+                let mut buffer = self.shape_line(sub, small_px, sub_limit);
                 label_end -= text_width(&buffer);
                 self.draw_buffer(pixmap, &mut buffer, label_end, text_y, sub_rgba);
                 label_end -= 8;
@@ -634,6 +665,30 @@ impl ContextMenuRenderer {
             }
             y += height;
         }
+    }
+
+    fn detail_rows(&mut self, effects: &str, buffs: &str, px: f32, width: i32) -> Vec<(String,bool)> {
+        let mut rows = Vec::new();
+        for (text, sep, is_buff) in [(effects," · ",false),(buffs,", ",true)] {
+            let mut row = String::new();
+            for part in text.split(sep).filter(|p| !p.is_empty()) {
+                let joined = if row.is_empty() { part.to_owned() } else {format!("{row}{sep}{part}")};
+                if text_width(&self.shape_line(&joined,px,i32::MAX)) <= width {
+                    row = joined;
+                } else {
+                    if !row.is_empty() { rows.push((std::mem::take(&mut row),is_buff)); }
+                    for word in part.split_whitespace() {
+                        let next = if row.is_empty() {word.to_owned()} else {format!("{row} {word}")};
+                        if !row.is_empty() && text_width(&self.shape_line(&next,px,i32::MAX)) > width {
+                            rows.push((std::mem::take(&mut row),is_buff));
+                            row = word.to_owned();
+                        } else {row = next;}
+                    }
+                }
+            }
+            if !row.is_empty() {rows.push((row,is_buff));}
+        }
+        rows
     }
 
     /// Shape one line of text, shortened with an ellipsis if it is wider than `max_width`.
@@ -853,6 +908,25 @@ fn blend_premultiplied_over(dst: &mut [u8], src_straight: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_cards() {
+        let mut r = ContextMenuRenderer::new();
+        let style = MenuStyle {width:460,..MenuStyle::default()};
+        let mut item = MenuEntry::item(501,"Big Package").subtext("Work · $3965 · 14 d · keeps 5%");
+        item.stacked = true;
+        let mut desc = MenuEntry::info("Drink +120 · Mood +5 · Health +10 · EXP +100");
+        desc.details = true;
+        let rows = r.detail_rows(&desc.label,"Hydration I (8 min)",13.,260);
+        assert!(rows.len() <= 5 && rows.last().unwrap().1);
+        assert_eq!(rows.iter().filter(|v| !v.1).map(|v|v.0.as_str()).collect::<Vec<_>>().join(" · "),desc.label);
+        let items = [item, MenuEntry::item(502,"Next"),desc];
+        let card = r.render_menu(&items,(20,20),None,None,&style).unwrap();
+        for dy in [4,24,39] {
+            assert_eq!(card.hit_test(55,20+PAD_Y+dy),MenuHit::Item(501));
+        }
+        assert_eq!(card.hit_test(55,20+PAD_Y+43),MenuHit::Item(502));
+    }
 
     #[test]
     fn hit_testing_follows_the_row_heights() {

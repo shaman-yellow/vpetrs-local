@@ -8,7 +8,7 @@ use vpet_content::{
     AnimatType, AnimationEntry, AnimationIndex, AnimationSource, GraphType, PetConfig,
 };
 use vpet_core::behaviour::{
-    IDLE_PERIOD_MS, IdleChoice, Liveliness, idle_choice, loop_duration, loops_done,
+    IDLE_PERIOD_MS, IdleChoice, Liveliness, idle_choice_with_play, loop_duration, loops_done,
 };
 use vpet_core::{ModeType, World};
 
@@ -217,6 +217,10 @@ pub struct InteractionController {
     target_px: u32,
     auto_walk_enabled: bool,
     idle_elapsed_ms: u32,
+    play_pool: Vec<(String, u32)>,
+    play_previous: Option<usize>,
+    play_fast: bool,
+    play_visible: bool,
     bubble_text: Option<String>,
     bubble_remaining_ms: u32,
     walk_subpx: f64,
@@ -248,6 +252,10 @@ impl InteractionController {
             target_px: target_px.max(32),
             auto_walk_enabled,
             idle_elapsed_ms: 0,
+            play_pool: Vec::new(),
+            play_previous: None,
+            play_fast: false,
+            play_visible: false,
             bubble_text: None,
             bubble_remaining_ms: 0,
             walk_subpx: 0.0,
@@ -266,6 +274,38 @@ impl InteractionController {
             pose_loops: 0,
             wants_talk: false,
         }
+    }
+
+    pub fn set_play_pool(&mut self, pool: Vec<(String, u32)>, fast: bool) {
+        self.play_pool = pool;
+        self.play_fast = fast;
+        self.play_previous = None;
+    }
+
+    pub fn detour_choices(&self, level: u32, current: &str) -> Vec<String> {
+        self.play_pool.iter().filter(|(g, limit)| *limit <= level && !g.eq_ignore_ascii_case(current))
+            .map(|(g, _)| format!("leisure/{g}")).collect()
+    }
+
+    pub fn set_play_visible(&mut self, visible: bool) {
+        self.play_visible = visible;
+    }
+
+    fn play_percent(&self, world: &World) -> u64 {
+        if self.play_pool.is_empty() || !self.play_visible || self.bubble_text.is_some()
+            || world.active_work.is_some() || world.trip.is_some() || world.focus.is_some()
+            || world.planner.running || world.pet.sleeping || world.pet.mode == ModeType::Ill
+            || world.pet.strength_food < 30.0 || world.pet.strength_drink < 30.0
+            || world.pet.strength < 20.0
+            || !self.play_pool.iter().any(|(_, limit)| *limit <= world.pet.level)
+        { return 0; }
+        if self.play_fast { return 100; }
+        let percent = match self.liveliness {
+            Liveliness::Calm => 40,
+            Liveliness::Normal => 50,
+            Liveliness::Lively => 60,
+        };
+        if self.night { percent / 2 } else { percent }
     }
 
     /// The player's preferences and the hour, set by the app as they change.
@@ -670,7 +710,23 @@ impl InteractionController {
                 self.idle_elapsed_ms = 0;
                 let max_x = (bounds.0 as i32 - sprite_logical.0 as i32).max(0);
                 let roll = world.rng.next_u64();
-                let next = match idle_choice(roll, self.liveliness, self.idle_loops, self.night) {
+                let next = match idle_choice_with_play(roll, self.liveliness, self.idle_loops,
+                    self.night, self.play_percent(world)) {
+                    IdleChoice::Play => {
+                        let mut choices: Vec<usize> = self.play_pool.iter().enumerate()
+                            .filter_map(|(i, (_, limit))| (*limit <= world.pet.level).then_some(i))
+                            .collect();
+                        if choices.len() > 1 {
+                            choices.retain(|i| Some(*i) != self.play_previous);
+                        }
+                        if choices.is_empty() { None } else {
+                            let at = choices[world.rng.next_index(choices.len())];
+                            self.play_previous = Some(at);
+                            let graph = &self.play_pool[at].0;
+                            eprintln!("Leisure: graph={:?}", graph);
+                            Some(ActionState::IdleFidget { name: Some(format!("leisure/{graph}")) })
+                        }
+                    }
                     IdleChoice::Move
                         if self.auto_walk_enabled && world.pet.mode != ModeType::Ill =>
                     {
@@ -1029,6 +1085,9 @@ impl InteractionController {
             ActionState::Idle => {
                 resolve_chain_start(index, GraphType::Default, None, mode, seed, None, true)
             }
+            ActionState::IdleFidget { name: Some(tag) } if tag.starts_with("leisure/") =>
+                resolve_chain_start(index, GraphType::Work, tag.strip_prefix("leisure/"),
+                    mode, seed, Some(4), false),
             ActionState::IdleFidget { name } => resolve_chain_start(
                 index,
                 GraphType::Idel,
@@ -1300,6 +1359,8 @@ impl InteractionController {
         };
 
         let loop_budget = match &self.state {
+            ActionState::IdleFidget { name: Some(tag) } if tag.starts_with("leisure/") => Some(4),
+            ActionState::IdleFidget { name: Some(_) } => Some(1),
             ActionState::Touch { .. }
             | ActionState::Saying
             | ActionState::SideHide { .. }

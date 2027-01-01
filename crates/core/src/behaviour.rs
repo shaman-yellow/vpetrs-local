@@ -56,6 +56,7 @@ impl Liveliness {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleChoice {
+    Play,
     Stay,
     Move,
     Fidget,
@@ -69,6 +70,13 @@ pub enum IdleChoice {
 /// it also dozes off more often.
 #[must_use]
 pub fn idle_choice(roll: u64, liveliness: Liveliness, idle_loops: u32, night: bool) -> IdleChoice {
+    idle_choice_with_play(roll, liveliness, idle_loops, night, 0)
+}
+
+/// Only divert Stay outcomes. The quotient uses the same roll without reusing its remainder.
+#[must_use]
+pub fn idle_choice_with_play(roll: u64, liveliness: Liveliness, idle_loops: u32,
+    night: bool, play_percent: u64) -> IdleChoice {
     let span = liveliness
         .interaction_cycle()
         .saturating_sub(idle_loops)
@@ -80,6 +88,7 @@ pub fn idle_choice(roll: u64, liveliness: Liveliness, idle_loops: u32, night: bo
         7 => IdleChoice::Nap,
         8..=10 => IdleChoice::Talk,
         11..=16 if night => IdleChoice::Nap,
+        _ if (roll / u64::from(span)) % 100 < play_percent => IdleChoice::Play,
         _ => IdleChoice::Stay,
     }
 }
@@ -137,6 +146,25 @@ mod tests {
             IdleChoice::Stay
         );
         assert_eq!(idle_choice(12, Liveliness::Calm, 0, true), IdleChoice::Nap);
+    }
+
+    #[test]
+    fn leisure_preserves_existing_actions() {
+        for night in [false, true] {
+            for live in [Liveliness::Calm, Liveliness::Normal, Liveliness::Lively] {
+                for loops in [0, 500] {
+                    for r in 0..20000_u64 {
+                        let base = idle_choice(r, live, loops, night);
+                        assert_eq!(idle_choice_with_play(r, live, loops, night, 0), base);
+                        let expected = if base == IdleChoice::Stay { IdleChoice::Play } else { base };
+                        assert_eq!(idle_choice_with_play(r, live, loops, night, 100), expected);
+                    }
+                }
+            }
+        }
+        let n = (0..20000_u64).filter(|&r|
+            idle_choice_with_play(r, Liveliness::Calm, 0, false, 40) == IdleChoice::Play).count();
+        assert_eq!(n, 7560);
     }
 
     #[test]

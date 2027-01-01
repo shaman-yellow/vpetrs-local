@@ -69,6 +69,20 @@ impl Default for World {
 }
 
 impl World {
+    // Run idle metabolism in isolation. No save, IPC or planner runs during this call.
+    pub fn tick_detour(&mut self, dt: f64, now: i64, idle_fraction: &mut f64) {
+        let job = self.active_work.take();
+        std::mem::swap(&mut self.logic_acc_secs, idle_fraction);
+        let _ = self.tick(dt, now);
+        std::mem::swap(&mut self.logic_acc_secs, idle_fraction);
+        self.active_work = job;
+    }
+
+    pub fn feed_from_spares(&mut self, food: &FoodEffect, now: i64) -> Result<u32, ActionError> {
+        if self.inventory.count(&food.name) < 3 { return Err(ActionError::InsufficientFunds); }
+        self.feed(food, now)
+    }
+
     #[must_use]
     pub fn new(profile: impl Into<String>, pet_name: impl Into<String>, seed: u64) -> Self {
         Self {

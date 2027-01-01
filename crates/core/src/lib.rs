@@ -99,6 +99,11 @@ mod tests {
         };
         assert_eq!(world.buy(&food, 2), Ok(2));
         assert!(world.buy(&food, 1).is_err());
+        assert!(world.feed_from_spares(&food, 0).is_err());
+        world.inventory.add(&food.name, 1);
+        world.feed_from_spares(&food, 0).unwrap();
+        assert_eq!(world.inventory.count(&food.name), 2);
+        assert_eq!(world.pet.money, 2.0);
         world.feed(&food, 0).unwrap();
         assert_eq!(world.inventory.count("Bun"), 1);
         assert!((world.pet.money - 2.0).abs() < 1e-9);
@@ -225,6 +230,25 @@ mod tests {
 
     fn run_secs(world: &mut World, secs: u32) -> Option<WorkReport> {
         (0..secs * 10).find_map(|_| world.tick(0.1, 0))
+    }
+
+    #[test]
+    fn detour_keeps_job_and_reward_phase() {
+        for kind in [WorkKind::Work, WorkKind::Study, WorkKind::Play] {
+            let mut w = World::default();
+            w.start_work(session(kind, 6.0, 1), 1).unwrap();
+            let _ = w.tick(14.0, 0);
+            let job = w.active_work.clone();
+            let mut fraction = 0.0;
+            w.tick_detour(17.0, 17, &mut fraction);
+            assert_eq!(job, w.active_work);
+            assert_eq!(fraction, 2.0);
+            assert_eq!(SaveFile::from_world(&w, 17).into_world().active_work, job);
+            let _ = w.tick(1.0, 18);
+            assert_eq!(w.active_work.as_ref().unwrap().remaining_secs, 45.0);
+            assert!(w.cancel_work().is_some());
+            assert!(w.active_work.is_none());
+        }
     }
 
     #[test]

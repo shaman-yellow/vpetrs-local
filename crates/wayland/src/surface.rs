@@ -470,6 +470,16 @@ impl WaylandShell {
     pub fn set_overlay_popup(&mut self, popup: Option<(Pixmap, (i32, i32))>) {
         let changed = self.overlay_popup.is_some() != popup.is_some() || popup.is_some();
         self.overlay_popup = popup;
+        let s120 = self.scale_120.max(60);
+        if s120 != 120 {
+            if let Some((pm, _)) = self.overlay_popup.as_mut() {
+                let w = logical_to_buffer_dim(pm.width(), s120);
+                let h = logical_to_buffer_dim(pm.height(), s120);
+                if let Ok(scaled) = vpet_render::scale_pixmap(pm, w, h) {
+                    *pm = scaled;
+                }
+            }
+        }
         if changed {
             self.needs_redraw = true;
             self.needs_region_update = true;

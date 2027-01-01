@@ -75,7 +75,7 @@ const QUICK_DRINK: &str = "quick-drink";
 /// The most a quick button spends.
 const QUICK_PRICE_CAP: f64 = 30.0;
 const MENU_PAGE_SIZE: usize = 12;
-const SUBMENU_WIDTH: u32 = 300;
+const SUBMENU_WIDTH: u32 = 460;
 
 /// Store filters: label and content-pack category (empty = everything).
 const STORE_CATEGORIES: [(&str, &str); 7] = [
@@ -110,6 +110,7 @@ pub struct RunOverrides {
 }
 
 struct RuntimeState {
+    leisure: Leisure,
     paths: AppPaths,
     config: AppConfig,
     watcher: ConfigWatcher,
@@ -1089,12 +1090,32 @@ impl RuntimeState {
             if entries.is_empty() {
                 return None;
             }
-            let sub_w = SUBMENU_WIDTH;
-            let sub_x = if primary_pos.0 + prim_w + sub_w as i32 + 8 <= screen_w as i32 {
+            // Keep the primary menu still; choose a side using logical pixels.
+            let left_room = (primary_pos.0 - 8).max(0) as u32;
+            let right_room = (screen_w as i32 - primary_pos.0 - prim_w - 8).max(0) as u32;
+            let want = match sub_id {
+                MENU_SETTINGS => 340,
+                MENU_WORK | life::MENU_SCHEDULE => 520,
+                _ => SUBMENU_WIDTH,
+            };
+            let sub_w = want.min(left_room.max(right_room)).max(160);
+            let sub_x = if right_room >= sub_w || right_room >= left_room {
                 primary_pos.0 + prim_w - 2
             } else {
-                (primary_pos.0 - sub_w as i32 + 2).max(10)
+                (primary_pos.0 - sub_w as i32 + 2).max(8)
             };
+            let mut entries = entries;
+            if sub_id == life::MENU_AGENCY {
+                for row in &mut entries {
+                    row.stacked = row.subtext.is_some();
+                }
+                // Use compact rows only if the screen cannot fit stacked offers.
+                if card_height(&entries) > screen_h as i32 - 20 {
+                    for row in &mut entries {
+                        row.stacked = row.is_header && row.subtext.is_some();
+                    }
+                }
+            }
 
             let above: i32 = prim_entries
                 .iter()
@@ -1309,7 +1330,8 @@ impl RuntimeState {
         if let Some(w) = &self.world.active_work {
             let mins = (w.remaining_secs / 60.0).ceil();
             entries.push(MenuEntry::meter(
-                w.spec.name.clone(),
+                if self.leisure.stage == Detour::None { w.spec.name.clone() }
+                else { format!("Paused - {}", w.spec.name) },
                 format!("{} · {mins:.0} min left", w.earned_label()),
                 w.progress_ratio(),
                 STAMINA,
@@ -1963,7 +1985,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
         .insert_source(Timer::from_duration(sim_period), move |_, (), state| {
             let dt_secs = 1.0 / f64::from(state.config.simulation.tick_hz.clamp(1, 60));
             let level_before = state.world.pet.level;
-            if let Some(report) = state.world.tick(dt_secs, unix_now()) {
+            if let Some(report) = state.tick_with_detours(dt_secs, unix_now()) {
                 state.anim.request_state(
                     crate::anim::ActionState::Idle,
                     true,
@@ -2212,6 +2234,9 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
                 &state.anim_index,
                 &mut state.world,
             );
+            state.anim.set_play_visible(state.desktop_menu.is_none()
+                && !state.shell.is_dragging() && state.shell.visible());
+            let peeking = state.leisure.stage == Detour::Peek && state.owns_detour();
             state.anim.advance(
                 33,
                 durs.as_deref(),
@@ -2224,6 +2249,11 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
                 &state.anim_index,
                 &mut state.world,
             );
+            if state.leisure.stage != Detour::None && !state.owns_detour() {
+                if peeking && matches!(state.anim.state(), crate::anim::ActionState::Working { .. }) {
+                    state.detour_action();
+                } else { state.resume_detour(); }
+            }
             if !state.shell.is_dragging() && state.desktop_menu.is_none() {
                 pos = step_pos;
                 state.shell.set_position(pos.0, pos.1);
@@ -2244,6 +2274,24 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
         &mut world,
     );
     anim.ensure_clip(&anim_index, &mut world);
+    let leisure = std::env::var("VPET_LEISURE").unwrap_or_default();
+    if matches!(leisure.as_str(), "on" | "fast") {
+        let mut pool: Vec<(String, u32)> = Vec::new();
+        let maid = std::env::var_os("VPET_DATA_DIR")
+            .and_then(|p| std::fs::read_to_string(PathBuf::from(p).join("mods/zz_vpet_five/maid-graphs.txt")).ok())
+            .unwrap_or_default();
+        for w in &pet_cfg.works {
+            if (w.kind == vpet_content::WorkKind::Play || maid.lines().any(|g| g.eq_ignore_ascii_case(&w.graph))) && !w.graph.is_empty()
+                && anim_index.entries().iter().any(|e| e.graph_type == GraphType::Work
+                    && e.animat != AnimatType::CEnd && e.name.eq_ignore_ascii_case(&w.graph))
+                && !pool.iter().any(|(g, _)| g.eq_ignore_ascii_case(&w.graph))
+            {
+                pool.push((w.graph.clone(), w.level_limit));
+            }
+        }
+        eprintln!("Leisure: mode={} indexed (graph, minimum level)={:?}", leisure, pool);
+        anim.set_play_pool(pool, leisure == "fast");
+    }
 
     info!(
         backend = shell.backend().as_str(),
@@ -2260,6 +2308,12 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
     let ai_worker = crate::ai::AiWorker::spawn(config.ai.clone());
     let audio_monitor = crate::music::AudioMonitor::spawn();
     let mut state = RuntimeState {
+        leisure: Leisure {
+            enabled: matches!(leisure.as_str(), "on" | "fast"),
+            fast: leisure == "fast",
+            snacks: std::env::var("VPET_PANTRY").as_deref() == Ok("on"),
+            ..Default::default()
+        },
         paths,
         config,
         watcher,
@@ -2276,7 +2330,7 @@ pub fn run_daemon(paths: AppPaths, mut config: AppConfig, overrides: RunOverride
         bubble_style,
         fallback_sprite,
         menu_renderer: None,
-        menu_style: MenuStyle::default(),
+        menu_style: MenuStyle { width: 348, ..MenuStyle::default() },
         desktop_menu: None,
         anim,
         shell,
@@ -2433,19 +2487,14 @@ fn idle_frame(index: &AnimationIndex) -> Option<&std::path::Path> {
 }
 
 fn push_food_details(entries: &mut Vec<MenuEntry>, food: Option<&FoodItem>) {
-    let mut lines = [String::new(), String::new(), String::new()];
+    let mut row = MenuEntry::info("Point at an item for details");
     if let Some(food) = food {
-        let effects = food.effects_label();
-        let parts: Vec<_> = effects.split(" · ").collect();
-        for (line, chunk) in lines.iter_mut().zip(parts.chunks(4)) {
-            *line = chunk.join(" · ");
-        }
-        lines[2] = food.buffs_label();
-    } else {
-        "Point at an item for details".clone_into(&mut lines[0]);
+        row.label = food.effects_label();
+        row.subtext = Some(food.buffs_label());
     }
+    row.details = true;
     entries.push(MenuEntry::separator());
-    entries.extend(lines.map(MenuEntry::info));
+    entries.push(row);
 }
 
 fn categorize_food_items(
@@ -2532,4 +2581,146 @@ fn spawn_desktop_input_prompt(socket_path: &std::path::Path, backend: Backend, p
             let _ = crate::ipc::send_ipc_request(&sock, &req);
         }
     });
+}
+
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Detour { #[default] None, Peek, Play, Snack }
+
+#[derive(Default)]
+struct Leisure {
+    enabled: bool,
+    fast: bool,
+    snacks: bool,
+    stage: Detour,
+    age: f64,
+    idle_fraction: f64,
+    last_snack: Option<Instant>,
+    recent: String,
+    elapsed: f64,
+}
+
+impl RuntimeState {
+    fn can_detour(&self) -> bool {
+        self.leisure.enabled && self.world.active_work.is_some()
+            && !self.world.pet.sleeping && self.world.pet.mode != ModeType::Ill
+            && self.world.pet.strength >= 20.0 && self.world.pet.strength_food >= 30.0
+            && self.world.pet.strength_drink >= 30.0 && self.world.focus.is_none()
+            && self.world.trip.is_none() && !self.world.planner.running
+            && self.shell.visible() && !self.shell.is_dragging() && self.desktop_menu.is_none()
+            && self.anim.bubble_text().is_none()
+    }
+
+    fn owns_detour(&self) -> bool {
+        use crate::anim::ActionState as A;
+        matches!((self.leisure.stage, self.anim.state()),
+            (Detour::Peek | Detour::Play, A::IdleFidget { .. }) |
+            (Detour::Snack, A::Eating { .. }))
+    }
+
+    fn resume_detour(&mut self) {
+        if self.leisure.stage == Detour::None { return; }
+        let owned = self.owns_detour();
+        self.leisure.stage = Detour::None;
+        eprintln!("Leisure: break ended after {:.1}s", self.leisure.age);
+        if owned {
+            let next = if let Some(w) = &self.world.active_work {
+                crate::anim::ActionState::Working { graph: w.spec.graph.clone() }
+            } else { crate::anim::ActionState::Idle };
+            self.anim.request_state(next, true, &self.anim_index, &mut self.world);
+        }
+    }
+
+    fn tick_with_detours(&mut self, dt: f64, now: i64) -> Option<vpet_core::WorkReport> {
+        use crate::anim::ActionState as A;
+        if self.leisure.stage != Detour::None {
+            if self.owns_detour() && self.leisure.age < 18.0 && self.world.active_work.is_some()
+                && !self.world.pet.sleeping && self.world.pet.mode != ModeType::Ill
+                && self.world.focus.is_none() && self.world.trip.is_none()
+                && !self.world.planner.running && self.shell.visible()
+            {
+                self.leisure.age += dt;
+                self.world.tick_detour(dt, now, &mut self.leisure.idle_fraction);
+                return None;
+            }
+            self.resume_detour();
+        }
+        let result = self.world.tick(dt, now);
+        if !self.leisure.enabled { return result; }
+        let Some(w) = &self.world.active_work else { self.leisure.elapsed = 0.0; return result; };
+        let elapsed = w.total_secs - w.remaining_secs;
+        if elapsed < self.leisure.elapsed { self.leisure.elapsed = 0.0; }
+        let old_slot = (self.leisure.elapsed / 15.0).floor();
+        self.leisure.elapsed = elapsed;
+        let slot = (elapsed / 15.0).floor();
+        if slot <= old_slot || w.remaining_secs <= 25.0 || !self.can_detour()
+            || !matches!(self.anim.state(), A::Working { .. }) { return result; }
+        // One opportunity every 2 minutes of actual task progress. Fast is for previews.
+        let chance = if self.leisure.fast { 100 } else if self.world.pet.feeling <
+            self.world.pet.feeling_max() * 0.55 { 65 } else { 45 };
+        let every = if self.leisure.fast { 2 } else { 8 };
+        if (slot as u64) % every != 0 || self.world.rng.next_u64() % 100 >= chance { return result; }
+        self.leisure.age = 0.0;
+        let first = if self.world.rng.next_u64() & 1 == 0 { ["meowlook","aside"] } else { ["aside","meowlook"] };
+        if let Some(name) = first.into_iter().find(|n| self.has_fidget(n)) {
+            eprintln!("Leisure: peek={name}");
+            self.leisure.stage = Detour::Peek;
+            self.anim.request_state(A::IdleFidget { name: Some(name.to_owned()) },
+                true, &self.anim_index, &mut self.world);
+        } else { self.detour_action(); }
+        result
+    }
+
+    fn has_fidget(&self, name: &str) -> bool {
+        self.anim_index.entries().iter().any(|e| e.graph_type == GraphType::Idel
+            && e.animat != AnimatType::CEnd && e.name.eq_ignore_ascii_case(name))
+    }
+
+    fn try_pantry(&mut self) -> bool {
+        if !self.leisure.snacks || self.leisure.last_snack.is_some_and(|t| t.elapsed().as_secs() < 1800)
+            || self.world.rng.next_u64() % 100 >= 35 { return false; }
+        let pet = &self.world.pet;
+        let limit = pet.strength_max() * 0.75;
+        let available: Vec<_> = self.content.foods.all().into_iter().filter(|f| {
+            let wanted = (f.category.eq_ignore_ascii_case("snack") && f.strength_food > 0.0
+                    && pet.strength_food + pet.store_strength_food < limit)
+                || (f.category.eq_ignore_ascii_case("drink") && f.strength_drink > 0.0
+                    && pet.strength_drink + pet.store_strength_drink < limit);
+            wanted && f.holiday.is_none() && (0.0..=15.0).contains(&f.price)
+                && f.health >= 0.0 && f.strength >= 0.0 && f.feeling >= 0.0
+                && f.strength_food >= 0.0 && f.strength_drink >= 0.0
+                && f.likability >= 0.0 && f.exp >= 0.0 && !f.buffs.iter().any(|b| b.effect.debuff)
+                && self.world.inventory.count(&f.name) >= 3
+        }).collect();
+        if available.is_empty() { return false; }
+        let food = available[self.world.rng.next_index(available.len())];
+        let effect = food.to_effect();
+        let Ok(levels) = self.world.feed_from_spares(&effect, unix_now()) else { return false; };
+        self.leisure.last_snack = Some(Instant::now());
+        self.leisure.stage = Detour::Snack;
+        eprintln!("Leisure: backpack -1 {:?}, left={}", food.name, self.world.inventory.count(&food.name));
+        self.anim.on_feed(food.graph.clone(), Some(food.name.clone()), food.image_path.clone(),
+            &self.anim_index, &mut self.world);
+        if levels > 0 { self.anim.on_level_up(&self.anim_index, &mut self.world); }
+        self.sync_tray();
+        true
+    }
+
+    fn detour_action(&mut self) {
+        if !self.can_detour() { self.resume_detour(); return; }
+        if self.try_pantry() { return; }
+        let Some(work) = &self.world.active_work else { self.resume_detour(); return; };
+        let mut pool = self.anim.detour_choices(self.world.pet.level, &work.spec.graph);
+        let poses: Vec<_> = ["yawning", "bubbles", "meow", "tennis", "squat", "boring"]
+            .into_iter().filter(|n| self.has_fidget(n)).map(str::to_owned).collect();
+        if pool.is_empty() || (!poses.is_empty() && self.world.rng.next_u64() % 4 == 0) { pool = poses; }
+        if pool.len() > 1 { pool.retain(|n| n != &self.leisure.recent); }
+        if pool.is_empty() { self.resume_detour(); return; }
+        let name = pool.swap_remove(self.world.rng.next_index(pool.len()));
+        eprintln!("Leisure: detour={name:?}");
+        self.leisure.recent = name.clone();
+        self.leisure.stage = Detour::Play;
+        self.anim.request_state(crate::anim::ActionState::IdleFidget { name: Some(name) },
+            true, &self.anim_index, &mut self.world);
+    }
 }
